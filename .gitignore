@@ -1,0 +1,42 @@
+# Notebooks (keep Python scripts only in repo)
+*.ipynb
+
+# Dormant / superseded local files
+latentGPT_1B.py
+stableGPT.py
+llama_tokenizer_vocab.json
+
+# Data & checkpoints
+data/
+checkpoints/
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.arrow
+
+# Secrets & environment
+.env
+local.env
+*.key
+
+# Logging & experiment tracking
+wandb/
+runs/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
