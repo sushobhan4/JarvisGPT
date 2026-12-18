@@ -1,9 +1,11 @@
-"""Pretraining script for LatentGPT (v2a) on TPU (torch_xla), CUDA, or CPU.
+"""Pretraining script for LatentGPT-1B (v2b) on TPU (torch_xla), CUDA, or CPU.
 
-Supports optional Weights & Biases logging and cloud artifact checkpoint sync
-so training can resume cleanly across sessions and accounts.
+Uses Adafactor (default) or AdamW, gradient accumulation, pre-clip gradient norm
+logging, perplexity logging, and optional Weights & Biases cloud artifact sync.
 
 Environment variables (optional):
+    DATA_PATH       Path to flat uint32 tokenized binary file
+    CHECKPOINT_DIR  Directory for saving/loading checkpoints
     WANDB_API_KEY   API key for Weights & Biases (or stored in Kaggle Secrets)
     WANDB_ENTITY    W&B entity/username
     WANDB_PROJECT   W&B project name
@@ -25,9 +27,10 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, DistributedSampler
 from transformers import AutoTokenizer
+from transformers.optimization import Adafactor
 
 from dataset import BinaryTokenDataset
-from model import LatentGPT, LatentGPTConfig, count_parameters
+from model import LatentGPT1B, LatentGPT1BConfig, count_parameters
 
 try:
     import wandb
@@ -36,28 +39,38 @@ except ImportError:
 
 
 # =============================================================================
-# DEFAULTS
+# DEFAULTS (LatentGPT-1B v2b — 1.198B params with vocab_size=32,000)
 # =============================================================================
 
 TOKENIZER_NAME = "NousResearch/Llama-2-7b-hf"
 TARGET_TOTAL_TOKENS = 5_217_273_779
 TOKEN_DTYPE = np.uint32
 
-# Model defaults (167.02M params with vocab_size=32,000)
-MAX_SEQ_LEN = 1024
-WINDOW_SIZE = 256
-D_MODEL = 1024
-N_LAYERS = 8
+# Model defaults
+D_MODEL = 2048
+N_LAYERS = 24
 N_HEADS = 16
-LATENT_DIM = 512
-FFN_HIDDEN = D_MODEL * 4
-DROPOUT = 0.1
+N_KV_HEADS = 8
+KV_LATENT_DIM = 512
+FFN_HIDDEN = 5504
+DROPOUT = 0.0
+
+# Depth memory defaults
+DEPTH_WINDOW = 6
+COMPRESSED_HISTORY_DIM = 256
+N_MEMORY_TOKENS = 64
+DEPTH_ATTN_HEADS = 4
+
+# Sequence self-attention defaults
+SEQ_WINDOW_SIZE = 256
 
 # Training defaults
-BATCH_SIZE = 32
+MAX_SEQ_LEN = 512
+MICROBATCH_SIZE = 1
+GRAD_ACCUM_STEPS = 32  # effective = 32 * 512 = 16,384 tokens/step (per device)
 LR = 3e-4
-WEIGHT_DECAY = 0.1
-WARMUP_STEPS = 500
+WEIGHT_DECAY = 0.01
+WARMUP_STEPS = 1000
 GRAD_CLIP_NORM = 1.0
 GRAD_CHECKPOINT = True
 LOG_EVERY = 100
@@ -99,7 +112,7 @@ def resolve_wandb_key() -> str:
         return ""
 
 
-def init_wandb_if_enabled(args: argparse.Namespace, is_master: bool) -> bool:
+def init_wandb_if_enabled(args: argparse.Namespace, world_size: int, is_master: bool) -> bool:
     if args.no_wandb or not is_master:
         return False
     if wandb is None:
@@ -118,16 +131,28 @@ def init_wandb_if_enabled(args: argparse.Namespace, is_master: bool) -> bool:
         "project": args.wandb_project,
         "resume": "allow",
         "config": {
-            "model_d_model": args.d_model,
-            "model_n_layers": args.n_layers,
-            "model_n_heads": args.n_heads,
-            "model_latent_dim": args.latent_dim,
-            "model_ffn_hidden": args.ffn_hidden,
+            "d_model": args.d_model,
+            "n_layers": args.n_layers,
+            "n_heads": args.n_heads,
+            "n_kv_heads": args.n_kv_heads,
+            "kv_latent_dim": args.kv_latent_dim,
+            "ffn_hidden": args.ffn_hidden,
+            "depth_window": args.depth_window,
+            "compressed_history_dim": args.compressed_dim,
+            "n_memory_tokens": args.n_memory_tokens,
+            "depth_attn_heads": args.depth_attn_heads,
             "window_size": args.window_size,
-            "batch_size": args.batch_size,
-            "learning_rate": args.lr,
             "max_seq_len": args.max_seq_len,
+            "microbatch_size": args.microbatch_size,
+            "grad_accum_steps": args.grad_accum_steps,
+            "effective_batch_tokens": args.microbatch_size
+            * args.grad_accum_steps
+            * world_size
+            * args.max_seq_len,
+            "optimizer": args.optimizer,
+            "lr": args.lr,
             "target_tokens": args.target_tokens,
+            "grad_checkpoint": args.grad_checkpoint,
         },
     }
     if args.wandb_entity:
@@ -140,7 +165,7 @@ def init_wandb_if_enabled(args: argparse.Namespace, is_master: bool) -> bool:
 
 
 def _artifact_ref(args: argparse.Namespace) -> str:
-    name = f"{args.wandb_run_id or 'latentgpt'}_checkpoint"
+    name = f"{args.wandb_run_id or 'latentgpt1b'}_checkpoint"
     if args.wandb_entity:
         return f"{args.wandb_entity}/{args.wandb_project}/{name}:latest"
     return f"{args.wandb_project}/{name}:latest"
@@ -167,7 +192,7 @@ def save_checkpoint(
     xm: Any = None,
 ) -> None:
     os.makedirs(os.path.dirname(ckpt_path) or ".", exist_ok=True)
-    checkpoint_data = {
+    payload = {
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
         "scheduler": scheduler.state_dict(),
@@ -177,24 +202,24 @@ def save_checkpoint(
     }
 
     if use_xla:
-        xm.save(checkpoint_data, ckpt_path)
+        xm.save(payload, ckpt_path)
         is_master = xm.is_master_ordinal()
     else:
-        torch.save(checkpoint_data, ckpt_path)
+        torch.save(payload, ckpt_path)
         is_master = True
 
-    _log(f"[ckpt] Local save completed at step {global_step:,}: {ckpt_path}", use_xla, xm)
+    _log(f"[ckpt] Local save complete at step {global_step:,}: {ckpt_path}", use_xla, xm)
 
     if is_master and wandb_active and wandb is not None:
         try:
-            _log("[ckpt] Uploading checkpoint artifact to W&B...", use_xla, xm)
-            artifact_name = f"{args.wandb_run_id or 'latentgpt'}_checkpoint"
+            _log("[ckpt] Uploading artifact to W&B...", use_xla, xm)
+            artifact_name = f"{args.wandb_run_id or 'latentgpt1b'}_checkpoint"
             artifact = wandb.Artifact(name=artifact_name, type="model")
             artifact.add_file(ckpt_path)
             wandb.log_artifact(artifact, aliases=["latest", f"step_{global_step}"])
-            _log("[ckpt] Cloud sync successful.", use_xla, xm)
+            _log("[ckpt] Cloud upload complete.", use_xla, xm)
         except Exception as exc:
-            _log(f"[ckpt] Cloud sync failed: {exc}", use_xla, xm)
+            _log(f"[ckpt] Upload failed: {exc}", use_xla, xm)
 
 
 def load_checkpoint(
@@ -209,47 +234,46 @@ def load_checkpoint(
     xm: Any = None,
 ) -> tuple[int, int, int]:
     is_master = xm.is_master_ordinal() if use_xla else True
-    has_checkpoint = False
+    has_ckpt = False
 
     if is_master:
         os.makedirs(args.checkpoint_dir, exist_ok=True)
         if os.path.exists(ckpt_path):
-            has_checkpoint = True
+            has_ckpt = True
             _log(f"[ckpt] Found local checkpoint: {ckpt_path}", use_xla, xm)
         elif wandb_active and wandb is not None:
             ref = _artifact_ref(args)
             try:
-                _log(f"[ckpt] Querying W&B artifact: {ref}", use_xla, xm)
+                _log(f"[ckpt] Querying W&B for {ref}", use_xla, xm)
                 artifact = wandb.use_artifact(ref)
                 artifact.download(root=args.checkpoint_dir)
                 if os.path.exists(ckpt_path):
-                    has_checkpoint = True
-                    _log("[ckpt] Cloud checkpoint retrieved.", use_xla, xm)
+                    has_ckpt = True
+                    _log("[ckpt] Checkpoint retrieved.", use_xla, xm)
                 else:
-                    _log("[ckpt] Artifact downloaded but expected filename not found.", use_xla, xm)
+                    _log("[ckpt] Artifact downloaded but file missing; starting fresh.", use_xla, xm)
             except Exception as exc:
-                _log(f"[ckpt] No cloud checkpoint found; starting fresh. ({exc})", use_xla, xm)
+                _log(f"[ckpt] No checkpoint found; starting fresh. ({exc})", use_xla, xm)
 
     if use_xla:
-        flag = torch.tensor(1 if has_checkpoint else 0, dtype=torch.int32, device=device)
-        xm.rendezvous("checkpoint_download_lock")
-        has_checkpoint = xm.all_reduce(xm.REDUCE_SUM, flag).item() > 0
+        flag = torch.tensor(1 if has_ckpt else 0, dtype=torch.int32, device=device)
+        xm.rendezvous("checkpoint_download_barrier")
+        has_ckpt = xm.all_reduce(xm.REDUCE_SUM, flag).item() > 0
 
-    if not has_checkpoint:
+    if not has_ckpt:
         return 0, 0, 0
 
-    _log("[ckpt] Loading checkpoint state...", use_xla, xm)
-    checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    model.load_state_dict(checkpoint["model"], strict=True)
-    optimizer.load_state_dict(checkpoint["optimizer"])
+    _log("[ckpt] Loading state dicts...", use_xla, xm)
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    model.load_state_dict(ckpt["model"], strict=True)
+    optimizer.load_state_dict(ckpt["optimizer"])
     move_optimizer_state_to_device(optimizer, device)
-    scheduler.load_state_dict(checkpoint["scheduler"])
-
-    global_step = int(checkpoint["global_step"])
-    trained_tokens = int(checkpoint["trained_tokens"])
-    epoch = int(checkpoint["epoch"])
+    scheduler.load_state_dict(ckpt["scheduler"])
+    global_step = int(ckpt["global_step"])
+    trained_tokens = int(ckpt["trained_tokens"])
+    epoch = int(ckpt["epoch"])
     _log(
-        f"[ckpt] Resumed at step {global_step:,} | Trained: {trained_tokens / 1e9:.3f}B tokens",
+        f"[ckpt] Resumed at step {global_step:,} | {trained_tokens / 1e9:.3f}B tokens trained",
         use_xla,
         xm,
     )
@@ -257,17 +281,45 @@ def load_checkpoint(
 
 
 def resolve_backend(requested: str) -> str:
-    if requested == "tpu":
-        return "tpu"
-    if requested == "cuda":
-        return "cuda"
-    if requested == "cpu":
-        return "cpu"
+    if requested in ("tpu", "cuda", "cpu"):
+        return requested
     if os.environ.get("PJRT_DEVICE", "").upper() == "TPU":
         return "tpu"
     if torch.cuda.is_available():
         return "cuda"
     return "cpu"
+
+
+def build_optimizer(model: torch.nn.Module, args: argparse.Namespace) -> torch.optim.Optimizer:
+    if args.optimizer == "adafactor":
+        return Adafactor(
+            model.parameters(),
+            lr=args.lr,
+            scale_parameter=False,
+            relative_step=False,
+            warmup_init=False,
+            weight_decay=args.weight_decay,
+            clip_threshold=1.0,
+        )
+
+    decay, no_decay = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.dim() < 2 or "norm" in name or "bias" in name or "token_emb" in name or "pool_queries" in name:
+            no_decay.append(p)
+        else:
+            decay.append(p)
+
+    return torch.optim.AdamW(
+        [
+            {"params": decay, "weight_decay": args.weight_decay},
+            {"params": no_decay, "weight_decay": 0.0},
+        ],
+        lr=args.lr,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+    )
 
 
 # =============================================================================
@@ -293,50 +345,40 @@ def train_worker(rank: int, args: argparse.Namespace, backend: str) -> None:
         is_master = True
 
     set_seed(args.seed, rank)
-    wandb_active = init_wandb_if_enabled(args, is_master)
+    wandb_active = init_wandb_if_enabled(args, world_size, is_master)
 
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, use_fast=True)
     vocab_size = args.vocab_size if args.vocab_size is not None else len(tokenizer)
 
-    cfg = LatentGPTConfig(
+    cfg = LatentGPT1BConfig(
         vocab_size=vocab_size,
         max_seq_len=args.max_seq_len,
         window_size=args.window_size,
         d_model=args.d_model,
         n_layers=args.n_layers,
         n_heads=args.n_heads,
-        latent_dim=args.latent_dim,
+        n_kv_heads=args.n_kv_heads,
+        kv_latent_dim=args.kv_latent_dim,
         ffn_hidden=args.ffn_hidden,
         dropout=args.dropout,
+        depth_window=args.depth_window,
+        compressed_dim=args.compressed_dim,
+        n_memory_tokens=args.n_memory_tokens,
+        depth_attn_heads=args.depth_attn_heads,
         use_grad_checkpoint=args.grad_checkpoint,
     )
-    model = LatentGPT.from_config(cfg).to(device)
+    model = LatentGPT1B.from_config(cfg).to(device)
+    n_params = count_parameters(model)
     _log(
-        f"[model] LatentGPT v2a initialized | {count_parameters(model):,} trainable params | device={device}",
+        f"[model] LatentGPT-1B v2b initialized | {n_params:,} ({n_params / 1e9:.3f}B) params | device={device}",
         use_xla,
         xm,
     )
 
-    decay, no_decay = [], []
-    for name, p in model.named_parameters():
-        if not p.requires_grad:
-            continue
-        if p.dim() < 2 or "norm" in name or "bias" in name or "token_emb" in name or "queries" in name:
-            no_decay.append(p)
-        else:
-            decay.append(p)
+    optimizer = build_optimizer(model, args)
 
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": decay, "weight_decay": args.weight_decay},
-            {"params": no_decay, "weight_decay": 0.0},
-        ],
-        lr=args.lr,
-        betas=(0.9, 0.95),
-        eps=1e-8,
-    )
-
-    estimated_total_steps = args.target_tokens // (args.batch_size * args.max_seq_len * world_size)
+    tokens_per_step = args.microbatch_size * args.grad_accum_steps * args.max_seq_len * world_size
+    estimated_total_steps = args.target_tokens // max(tokens_per_step, 1)
 
     def lr_lambda(step: int) -> float:
         if step < args.warmup_steps:
@@ -370,7 +412,7 @@ def train_worker(rank: int, args: argparse.Namespace, backend: str) -> None:
     )
     loader = DataLoader(
         dataset,
-        batch_size=args.batch_size,
+        batch_size=args.microbatch_size,
         sampler=sampler,
         num_workers=args.num_workers,
         drop_last=True,
@@ -380,8 +422,11 @@ def train_worker(rank: int, args: argparse.Namespace, backend: str) -> None:
     model.train()
     epoch = start_epoch
     running_loss = 0.0
+    accum_steps = 0
     log_steps = 0
     log_start = time.time()
+
+    optimizer.zero_grad(set_to_none=True)
 
     try:
         while trained_tokens < args.target_tokens:
@@ -397,70 +442,82 @@ def train_worker(rank: int, args: argparse.Namespace, backend: str) -> None:
                     x = x.to(device, non_blocking=True)
                     y = y.to(device, non_blocking=True)
 
-                optimizer.zero_grad(set_to_none=True)
                 logits = model(x)
                 loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), y.reshape(-1))
-                loss.backward()
+                (loss / args.grad_accum_steps).backward()
 
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip_norm)
-                if use_xla:
-                    xm.optimizer_step(optimizer)
-                else:
-                    optimizer.step()
-                scheduler.step()
-
-                batch_tokens = x.numel()
-                trained_tokens += int(batch_tokens * world_size)
-                global_step += 1
                 running_loss += loss.detach().item()
-                log_steps += 1
+                accum_steps += 1
 
-                if global_step % args.log_every == 0:
-                    avg_loss = running_loss / max(log_steps, 1)
-                    elapsed = max(time.time() - log_start, 1e-6)
-                    toks_per_s = (log_steps * args.batch_size * world_size * args.max_seq_len) / elapsed
-                    lr_now = scheduler.get_last_lr()[0]
-
-                    _log(
-                        f"Step {global_step:,} | "
-                        f"Loss {avg_loss:.4f} | "
-                        f"LR {lr_now:.2e} | "
-                        f"{toks_per_s:,.0f} tok/s | "
-                        f"Trained: {trained_tokens / 1e9:.3f}B",
-                        use_xla,
-                        xm,
+                if accum_steps % args.grad_accum_steps == 0:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), args.grad_clip_norm
                     )
+                    grad_norm_val = float(grad_norm.item() if torch.is_tensor(grad_norm) else grad_norm)
 
-                    if is_master and wandb_active and wandb is not None:
-                        wandb.log(
-                            {
-                                "train/loss": avg_loss,
-                                "train/learning_rate": lr_now,
-                                "perf/tokens_per_sec": toks_per_s,
-                                "progress/trained_tokens_billions": trained_tokens / 1e9,
-                                "progress/epoch": epoch,
-                            },
-                            step=global_step,
+                    if use_xla:
+                        xm.optimizer_step(optimizer)
+                    else:
+                        optimizer.step()
+                    scheduler.step()
+                    optimizer.zero_grad(set_to_none=True)
+
+                    batch_tokens = x.numel() * args.grad_accum_steps
+                    trained_tokens += int(batch_tokens * world_size)
+                    global_step += 1
+                    log_steps += 1
+
+                    if global_step % args.log_every == 0:
+                        avg_loss = running_loss / max(args.grad_accum_steps * log_steps, 1)
+                        ppl = math.exp(min(avg_loss, 20.0))
+                        elapsed = max(time.time() - log_start, 1e-6)
+                        toks_per_s = (log_steps * tokens_per_step) / elapsed
+                        lr_now = scheduler.get_last_lr()[0]
+
+                        _log(
+                            f"Step {global_step:,} | "
+                            f"Loss {avg_loss:.4f} | "
+                            f"PPL {ppl:.2f} | "
+                            f"GradNorm {grad_norm_val:.3f} | "
+                            f"LR {lr_now:.2e} | "
+                            f"{toks_per_s:,.0f} tok/s | "
+                            f"Trained {trained_tokens / 1e9:.3f}B tokens",
+                            use_xla,
+                            xm,
                         )
 
-                    running_loss = 0.0
-                    log_steps = 0
-                    log_start = time.time()
+                        if is_master and wandb_active and wandb is not None:
+                            wandb.log(
+                                {
+                                    "train/loss": avg_loss,
+                                    "train/perplexity": ppl,
+                                    "train/learning_rate": lr_now,
+                                    "train/grad_norm": grad_norm_val,
+                                    "perf/tokens_per_sec": toks_per_s,
+                                    "progress/trained_tokens_billions": trained_tokens / 1e9,
+                                    "progress/epoch": epoch,
+                                },
+                                step=global_step,
+                            )
 
-                if args.save_every > 0 and global_step % args.save_every == 0:
-                    save_checkpoint(
-                        model,
-                        optimizer,
-                        scheduler,
-                        global_step,
-                        trained_tokens,
-                        epoch,
-                        ckpt_path,
-                        args,
-                        use_xla,
-                        wandb_active,
-                        xm,
-                    )
+                        running_loss = 0.0
+                        log_steps = 0
+                        log_start = time.time()
+
+                    if args.save_every > 0 and global_step % args.save_every == 0:
+                        save_checkpoint(
+                            model,
+                            optimizer,
+                            scheduler,
+                            global_step,
+                            trained_tokens,
+                            epoch,
+                            ckpt_path,
+                            args,
+                            use_xla,
+                            wandb_active,
+                            xm,
+                        )
 
             if args.max_steps is not None and global_step >= args.max_steps:
                 break
@@ -468,7 +525,22 @@ def train_worker(rank: int, args: argparse.Namespace, backend: str) -> None:
             epoch += 1
             gc.collect()
     except KeyboardInterrupt:
-        _log("[interrupt] Saving checkpoint before exit...", use_xla, xm)
+        _log("[interrupt] KeyboardInterrupt — saving final checkpoint...", use_xla, xm)
+        save_checkpoint(
+            model,
+            optimizer,
+            scheduler,
+            global_step,
+            trained_tokens,
+            epoch,
+            ckpt_path,
+            args,
+            use_xla,
+            wandb_active,
+            xm,
+        )
+
+    if args.save_final:
         save_checkpoint(
             model,
             optimizer,
@@ -486,14 +558,14 @@ def train_worker(rank: int, args: argparse.Namespace, backend: str) -> None:
     if is_master and wandb_active and wandb is not None:
         wandb.finish()
     _log(
-        f"Training complete. Steps: {global_step:,} | Trained: {trained_tokens / 1e9:.3f}B tokens",
+        f"Training complete. Steps: {global_step:,} | Tokens: {trained_tokens / 1e9:.3f}B",
         use_xla,
         xm,
     )
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Pretrain LatentGPT (v2a).")
+    parser = argparse.ArgumentParser(description="Pretrain LatentGPT-1B (v2b).")
     parser.add_argument(
         "--data-path",
         type=str,
@@ -510,20 +582,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vocab-size", type=int, default=None)
 
     # Architecture
-    parser.add_argument("--max-seq-len", type=int, default=MAX_SEQ_LEN)
-    parser.add_argument("--window-size", type=int, default=WINDOW_SIZE)
     parser.add_argument("--d-model", type=int, default=D_MODEL)
     parser.add_argument("--n-layers", type=int, default=N_LAYERS)
     parser.add_argument("--n-heads", type=int, default=N_HEADS)
-    parser.add_argument("--latent-dim", type=int, default=LATENT_DIM)
+    parser.add_argument("--n-kv-heads", type=int, default=N_KV_HEADS)
+    parser.add_argument("--kv-latent-dim", type=int, default=KV_LATENT_DIM)
     parser.add_argument("--ffn-hidden", type=int, default=FFN_HIDDEN)
     parser.add_argument("--dropout", type=float, default=DROPOUT)
+    parser.add_argument("--window-size", type=int, default=SEQ_WINDOW_SIZE)
+    parser.add_argument("--depth-window", type=int, default=DEPTH_WINDOW)
+    parser.add_argument("--compressed-dim", type=int, default=COMPRESSED_HISTORY_DIM)
+    parser.add_argument("--n-memory-tokens", type=int, default=N_MEMORY_TOKENS)
+    parser.add_argument("--depth-attn-heads", type=int, default=DEPTH_ATTN_HEADS)
     parser.add_argument("--no-grad-checkpoint", dest="grad_checkpoint", action="store_false")
     parser.set_defaults(grad_checkpoint=GRAD_CHECKPOINT)
 
     # Optimization
     parser.add_argument("--target-tokens", type=int, default=TARGET_TOTAL_TOKENS)
-    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    parser.add_argument("--max-seq-len", type=int, default=MAX_SEQ_LEN)
+    parser.add_argument("--microbatch-size", type=int, default=MICROBATCH_SIZE)
+    parser.add_argument("--grad-accum-steps", type=int, default=GRAD_ACCUM_STEPS)
+    parser.add_argument("--optimizer", choices=("adafactor", "adamw"), default="adafactor")
     parser.add_argument("--lr", type=float, default=LR)
     parser.add_argument("--weight-decay", type=float, default=WEIGHT_DECAY)
     parser.add_argument("--warmup-steps", type=int, default=WARMUP_STEPS)
@@ -535,12 +614,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--nprocs", type=int, default=1, help="Number of XLA TPU processes.")
     parser.add_argument("--log-every", type=int, default=LOG_EVERY)
     parser.add_argument("--save-every", type=int, default=SAVE_EVERY)
+    parser.add_argument("--no-save-final", dest="save_final", action="store_false")
+    parser.set_defaults(save_final=True)
     parser.add_argument("--num-workers", type=int, default=NUM_WORKERS)
     parser.add_argument("--seed", type=int, default=SEED)
 
     # W&B
     parser.add_argument("--wandb-entity", type=str, default=os.environ.get("WANDB_ENTITY", ""))
-    parser.add_argument("--wandb-project", type=str, default=os.environ.get("WANDB_PROJECT", "LatentGPT-TPU"))
+    parser.add_argument("--wandb-project", type=str, default=os.environ.get("WANDB_PROJECT", "LatentGPT-1B-TPU"))
     parser.add_argument("--wandb-run-id", type=str, default=os.environ.get("WANDB_RUN_ID", ""))
     parser.add_argument("--no-wandb", action="store_true")
     return parser.parse_args()

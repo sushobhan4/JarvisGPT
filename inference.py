@@ -1,4 +1,4 @@
-"""Text generation CLI for LatentGPT (v2a)."""
+"""Text generation CLI for LatentGPT-1B (v2b)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer
 
-from model import LatentGPT, LatentGPTConfig
+from model import LatentGPT1B, LatentGPT1BConfig
 
 TOKENIZER_NAME = "NousResearch/Llama-2-7b-hf"
 
@@ -23,8 +23,8 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def load_model(checkpoint_path: str, cfg: LatentGPTConfig, device: torch.device) -> LatentGPT:
-    model = LatentGPT.from_config(cfg).to(device)
+def load_model(checkpoint_path: str, cfg: LatentGPT1BConfig, device: torch.device) -> LatentGPT1B:
+    model = LatentGPT1B.from_config(cfg).to(device)
     print(f"Loading checkpoint: {checkpoint_path}")
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     state_dict = checkpoint["model"] if isinstance(checkpoint, dict) and "model" in checkpoint else checkpoint
@@ -42,11 +42,11 @@ def load_model(checkpoint_path: str, cfg: LatentGPTConfig, device: torch.device)
 
 @torch.inference_mode()
 def generate(
-    model: LatentGPT,
+    model: LatentGPT1B,
     tokenizer,
     prompt: str,
     device: torch.device,
-    max_seq_len: int = 1024,
+    max_seq_len: int = 512,
     max_new_tokens: int = 200,
     temperature: float = 0.8,
     top_k: int = 50,
@@ -101,8 +101,8 @@ def generate(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run inference with LatentGPT (v2a).")
-    parser.add_argument("--checkpoint", type=str, default="step_084000.pt")
+    parser = argparse.ArgumentParser(description="Run inference with LatentGPT-1B (v2b).")
+    parser.add_argument("--checkpoint", type=str, default="checkpoints/latest_checkpoint.pt")
     parser.add_argument("--tokenizer", type=str, default=TOKENIZER_NAME)
     parser.add_argument("--prompt", type=str, default="The sky is ")
     parser.add_argument("--max-new-tokens", type=int, default=100)
@@ -110,13 +110,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--top-k", type=int, default=50)
     parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--repetition-penalty", type=float, default=1.1)
-    parser.add_argument("--max-seq-len", type=int, default=1024)
+    parser.add_argument("--max-seq-len", type=int, default=512)
     parser.add_argument("--window-size", type=int, default=256)
-    parser.add_argument("--d-model", type=int, default=1024)
-    parser.add_argument("--n-layers", type=int, default=8)
+    parser.add_argument("--d-model", type=int, default=2048)
+    parser.add_argument("--n-layers", type=int, default=24)
     parser.add_argument("--n-heads", type=int, default=16)
-    parser.add_argument("--latent-dim", type=int, default=512)
-    parser.add_argument("--ffn-hidden", type=int, default=4096)
+    parser.add_argument("--n-kv-heads", type=int, default=8)
+    parser.add_argument("--kv-latent-dim", type=int, default=512)
+    parser.add_argument("--ffn-hidden", type=int, default=5504)
+    parser.add_argument("--depth-window", type=int, default=6)
+    parser.add_argument("--compressed-dim", type=int, default=256)
+    parser.add_argument("--n-memory-tokens", type=int, default=64)
+    parser.add_argument("--depth-attn-heads", type=int, default=4)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -128,16 +133,22 @@ def main() -> None:
     device = torch.device(args.device)
 
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, use_fast=True)
-    cfg = LatentGPTConfig(
+    cfg = LatentGPT1BConfig(
         vocab_size=len(tokenizer),
         max_seq_len=args.max_seq_len,
         window_size=args.window_size,
         d_model=args.d_model,
         n_layers=args.n_layers,
         n_heads=args.n_heads,
-        latent_dim=args.latent_dim,
+        n_kv_heads=args.n_kv_heads,
+        kv_latent_dim=args.kv_latent_dim,
         ffn_hidden=args.ffn_hidden,
         dropout=0.0,
+        depth_window=args.depth_window,
+        compressed_dim=args.compressed_dim,
+        n_memory_tokens=args.n_memory_tokens,
+        depth_attn_heads=args.depth_attn_heads,
+        use_grad_checkpoint=False,
     )
     model = load_model(args.checkpoint, cfg, device)
 
